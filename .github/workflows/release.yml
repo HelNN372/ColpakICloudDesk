@@ -1,0 +1,117 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'ColpakICloudDesk/**'
+      - 'model-checks/**'
+      - '.github/workflows/release.yml'
+      - 'global.json'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+      - name: Read and validate version
+        id: version
+        shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          [xml]$project = Get-Content ColpakICloudDesk/ColpakICloudDesk.csproj
+          $version = [string]$project.Project.PropertyGroup.Version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a numeric major.minor.patch project version.' }
+          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -ne "v$version") { throw 'Tag and project version must match.' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Run device and persistence checks
+        run: dotnet run --project model-checks/Checks.csproj -c Release
+      - name: Build Windows x64 single-file executable
+        run: dotnet publish ColpakICloudDesk/ColpakICloudDesk.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o publish
+      - name: Package release files
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          New-Item artifacts -ItemType Directory -Force | Out-Null
+          Copy-Item publish/ColpakICloudDesk.exe artifacts/
+          Compress-Archive -Path publish/ColpakICloudDesk.exe, ColpakICloudDesk/README.txt -DestinationPath "artifacts/ColpakICloudDesk-$env:APP_VERSION-win-x64.zip"
+          $lines = Get-ChildItem artifacts -File | Sort-Object Name | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
+          }
+          [IO.File]::WriteAllLines("$pwd/artifacts/SHA256SUMS.txt", $lines, [Text.UTF8Encoding]::new($false))
+          @"
+          Windows 10/11 x64. Requires Microsoft Edge WebView2 Runtime.
+          .NET and Python do not need to be installed separately.
+
+          Experimental release. Live Apple login and the reported intermittent crash have not been verified by this build.
+          "@ | Set-Content artifacts/release-notes.md -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-${{ needs.build.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+          path: artifacts
+      - name: Create or finish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          APP_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v${APP_VERSION}"
+          if gh release view "$tag" --json isDraft --jq '.isDraft' > release-state.txt 2>/dev/null; then
+            released_sha="$(gh api "repos/${GH_REPO}/commits/${tag}" --jq '.sha')"
+            if [ "$released_sha" != "$GITHUB_SHA" ]; then
+              echo 'This version already belongs to a different commit. Increment <Version> before publishing another release.' >&2
+              exit 1
+            fi
+            if [ "$(cat release-state.txt)" = 'false' ]; then
+              echo "Release ${tag} is already published for this commit."
+              echo "Release: https://github.com/${GH_REPO}/releases/tag/${tag}" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --draft --title "Colpak iCloud Desk ${APP_VERSION}" --notes-file artifacts/release-notes.md
+          fi
+          gh release upload "$tag" artifacts/ColpakICloudDesk.exe artifacts/*-win-x64.zip artifacts/SHA256SUMS.txt --clobber
+          gh release edit "$tag" --draft=false --latest
+          echo "Release: https://github.com/${GH_REPO}/releases/tag/${tag}" >> "$GITHUB_STEP_SUMMARY"
